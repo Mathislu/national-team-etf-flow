@@ -16,15 +16,35 @@ on:
     - cron: "0 8 * * *"      # 16:00 北京 每天
     - cron: "0 15 * * *"     # 23:00 北京 每天
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/daily-refresh.yml'
+      - 'refresh.py'
+      - 'refresh_broad.py'
+      - 'build_flow.py'
 
 permissions:
   contents: write
 
+# 刷新可能超过 cron 间隔；串行运行，避免同时回写报表和缓存。
+concurrency:
+  group: daily-refresh
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  PYTHONUNBUFFERED: '1'
+
 jobs:
   refresh:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       # 份额历史缓存已纳入仓库(_etf_shares_cache.json), checkout即得完整5年基线;
       # refresh.py 每次增量拉取并写回, 下方提交阶段将更新后的缓存一并提交回推, 云端自持不依赖本地/actions-cache
@@ -43,11 +63,15 @@ jobs:
         run: |
           python refresh_broad.py || (echo "::warning::宽基首次刷新失败, 60s后重试"; sleep 60; python refresh_broad.py)
 
-      - name: 生成走势图高清图片(3倍像素截图)
+      # 截图是可选产物；安装浏览器或系统依赖失败也应继续发布 HTML。
+      - name: 生成走势图高清图片(可选)
+        continue-on-error: true
+        timeout-minutes: 10
         run: |
-          pip install playwright
+          python -m pip install --retries 3 playwright
+          sudo apt-get update
           python -m playwright install --with-deps chromium
-          python shot_flow.py || echo "::warning::走势图截图失败(不影响报表)"
+          python shot_flow.py
 
       - name: 将生成报表复制为 index.html / broad.html 并提交(含走势图/份额/K线缓存回写)
         run: |
@@ -55,7 +79,7 @@ jobs:
           [ -f "全市场宽基指数基金统计.html" ] && cp "全市场宽基指数基金统计.html" broad.html
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add index.html _etf_shares_cache.json
+          git add "国家队ETF每日净买入卖出报表.html" index.html _etf_shares_cache.json
           [ -f _kline_cache.json ] && git add _kline_cache.json
           [ -f "全市场宽基指数基金统计.html" ] && git add "全市场宽基指数基金统计.html" broad.html
           [ -f _broad_shares_cache.json ] && git add _broad_shares_cache.json
@@ -69,7 +93,27 @@ jobs:
           [ -f flow-chart-broad.png ] && git add flow-chart-broad.png
           if git diff --cached --quiet; then
             echo "报表无变化, 跳过提交"
-          else
-            git commit -m "chore: 每日自动刷新国家队ETF净买卖报表 ($(date +%F\ %T) 北京+8)"
-            git push
+            exit 0
           fi
+
+          git commit -m "chore: 每日自动刷新国家队ETF净买卖报表 ($(date +%F\ %T) 北京+8)"
+          for attempt in 1 2 3 4; do
+            if git push origin HEAD:main; then
+              echo "已推送(第 $attempt 次尝试)"
+              exit 0
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              break
+            fi
+            echo "::warning::推送失败，先同步远端再重试"
+            if git fetch origin main; then
+              if ! git rebase origin/main; then
+                git rebase --abort || true
+                echo "::error::远端报表或缓存发生冲突，已停止以保留双方数据，请重新运行刷新"
+                exit 1
+              fi
+            fi
+            sleep 10
+          done
+          echo "::error::连续 4 次推送失败，报表尚未保存到远端"
+          exit 1
