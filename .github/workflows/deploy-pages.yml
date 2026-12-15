@@ -15,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 
@@ -28,10 +29,11 @@ jobs:
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
     steps:
       - name: 获取最新报表
         uses: actions/checkout@v4
@@ -54,6 +56,41 @@ jobs:
         with:
           path: _site
 
+      # 上传成功后，Actions API 偶尔需要几秒才能查询到制品。
+      - name: 等待网站文件可读取
+        uses: actions/github-script@v7
+        with:
+          script: |
+            for (let attempt = 1; attempt <= 6; attempt++) {
+              try {
+                const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+                  ...context.repo,
+                  run_id: context.runId
+                });
+                if (data.artifacts.some(a => a.name === 'github-pages' && !a.expired)) {
+                  core.info('网站文件已可读取');
+                  return;
+                }
+              } catch (error) {
+                core.warning('查询网站文件失败: ' + error.message);
+              }
+              if (attempt < 6) {
+                core.info('等待网站文件同步，第 ' + attempt + ' 次查询');
+                await new Promise(resolve => setTimeout(resolve, 5000));
+              }
+            }
+            throw new Error('上传的网站文件仍不可读取，停止部署以保留现有网站');
+
       - name: 发布网站
         id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+
+      - name: 等待后重试发布
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 10
+
+      - name: 重试发布网站
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v4
