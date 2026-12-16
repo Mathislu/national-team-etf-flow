@@ -56,7 +56,7 @@ def load_trade_calendar(cache):
     if days and days[-1] >= today:
         return set(days)
     try:
-        df = ak.tool_trade_date_hist_sina()
+        df = ak.calendar_trade_date_hist_sina()
         days = sorted({str(x)[:10].replace("-", "") for x in df["trade_date"]})
         if days:
             cache["trade_days"] = {"days": days, "end": days[-1]}
@@ -429,7 +429,7 @@ def fill_kline_gaps(dates, arr, cmap, secid, tx_code, label):
     rest = [(i, k) for i, k in miss if not arr[i]]
     if rest:
         try:
-            sdf = ak.stock_zh_index_daily(symbol=tx_code)
+            sdf = ak.index_zh_daily_sina(symbol=tx_code)
             smap = {}
             for _, rw in sdf.iterrows():
                 kk = str(rw["date"])[:10].replace("-", "")
